@@ -1,0 +1,7 @@
+# VexClick runtime dependencies (Windows, Python 3.12 tested)
+customtkinter==6.0.0
+keyboard==0.13.5
+numpy==2.5.5
+opencv-python==5.1.0.95
+pillow==13.0.0
+pyautogui==0.9.54

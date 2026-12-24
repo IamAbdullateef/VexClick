@@ -1,0 +1,34 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+pytest-of-*/
+.ruff_cache/
+.mypy_cache/
+
+# Build artifacts (VexClick.exe is built locally with build.bat)
+build/
+dist/
+*.egg-info/
+
+# Local runtime data
+targets/
+crash.log
+*.log
+*selftest*.json
+_*selftest*.json
+
+# Local screenshots and temporary files
+_artifacts/
+screenshots/
+screenshot_*.png
+*.tmp
+*.bak
+~$*
+*.lnk
+Thumbs.db
+.DS_Store
