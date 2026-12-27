@@ -4,10 +4,100 @@ A dark-mode Windows desktop tool that watches the screen for reference images
 and clicks the best match automatically. VexClick runs as a **standard user by
 default — its manifest is `asInvoker` and it never forces a UAC prompt**.
 
-Image matching uses OpenCV. Pointer movement **and** mouse buttons now use the
-Win32 **`SendInput`** API (version 1.2.0). The manifest stays `asInvoker`.
+Image matching uses OpenCV. Pointer movement **and** mouse buttons use the
+Win32 **`SendInput`** API (version 1.0.1). The manifest stays `asInvoker`.
 
 ![VexClick dashboard after finding and clicking a target](docs/dashboard.png)
+
+## Fixed in 1.0.1 — interact while the target is still visible
+
+The 1.2.0 loop detected a short-lived target (the purple finger **x2** bubble in
+Roblox) but moved the pointer too late: by then the bubble had already
+disappeared and the click landed on empty space. Two things caused the delay:
+
+- every detection correlated the full screen **twice** (`pyautogui.locate` for
+  a presence check, then a second `cv2.matchTemplate` to find the peak), and
+- the whole click sequence then started from those old match coordinates.
+
+On the 3840 × 1080 virtual desktop here, a 1.2.0 hit took ~100 ms to capture
+plus ~610–640 ms of double correlation before the pointer could move, and the
+glide/wobble added ~300 ms before the button went down. The bubble does not
+live that long.
+
+1.0.1 keeps the same OpenCV `TM_CCOEFF_NORMED` colour-template recognition and
+confidence threshold, but each template is scored in **one** pass. A hit is
+only a candidate: it is re-localized with a **brand-new capture** of the matched
+area (the match rectangle + 64 px) immediately before any movement, and the
+freshly measured centre is what gets clicked. The check runs again after the
+glide and immediately before the button down. If the target is gone, the stale
+coordinates are discarded and scanning continues at once — the pointer is not
+moved towards the old spot. If the target has drifted a little, the clicker
+re-aims at the new centre. Disappearance is never awaited; it can only cancel a
+click, never enable one. After the click the scanner resumes immediately: the
+configured post-click delay is a minimum gap between clicks, not a pause in
+watching the screen.
+
+### Follow-up fix: why the fresh-capture warning still appeared
+
+After 1.0.1 the Activity Log could still show “Target at (…) is no longer
+visible in the fresh capture — stale coordinates discarded; rescanning now.”
+The initial match and the verification used the same pixels, monitor and
+scale (checked against the real Win32 capture), so this was not a coordinate
+mismatch: the screenshot had simply gone stale while detection was running.
+
+- one full-resolution `TM_CCOEFF_NORMED` pass for one 178×174 template on the
+  3840×1080 desktop costs ~0.17 s; with the six x2 screenshots loaded a scan
+  measured ~1.03 s (plus ~55 ms capture) before the fresh confirmation ran;
+- a match seen while the post-click cooldown was still running was held until
+  the cooldown ended and only then confirmed, ageing it further;
+- the fresh confirmation re-scored every loaded template in the local window,
+  although only the winning template needs to be confirmed.
+
+The follow-up changes:
+
+- On large frames `find_best_match()` first runs a quarter-size correlation to
+  propose up to 8 candidate areas per template, then scores only those areas
+  at full resolution. The returned score and threshold are still the exact
+  full-resolution `TM_CCOEFF_NORMED` value. Six x2 templates on a 1920×1080
+  frame: ~612 ms → ~70 ms; on the 3840×1080 desktop: ~1035 ms → ~130 ms.
+  Small frames keep the direct full-resolution pass.
+- Fresh confirmation re-scores only the template that produced the candidate.
+- A match found during the cooldown is skipped and the screen keeps being
+  scanned at the scan interval; it is never held and confirmed after the wait.
+- If the local ±64 px confirmation misses, VexClick immediately takes one new
+  full-frame capture and re-locates the target. If it is still on screen
+  elsewhere, its **new** centre is confirmed and used instead of logging
+  “stale” and waiting for another loop. If it really is gone, nothing moves.
+
+### Follow-up: hover highlight made the fresh verification reject a visible target
+
+After the latency fix the pointer was arriving correctly, but the click could
+still be cancelled by the visibility guard.  Reproduced live with the in-game
+Shop button: before the move the template matched at 1.000; with the cursor
+resting on the button its hover highlight/scale changed the pixels and the
+same template correlated at only ~0.35–0.49 — below the user’s 0.80 detection
+threshold.  The fresh verification therefore concluded “no longer visible in
+the fresh capture” and threw away valid coordinates **without ever sending
+DOWN**, even though the highlighted button was still on screen and clickable.
+
+The fix keeps the fresh-capture check and the strict detection threshold:
+
+- Detection of a new target still uses the full user confidence.  Only the
+  confirmation of an already detected candidate after the pointer arrives uses
+  a lower hover floor: `min(confidence, max(0.30, confidence * 0.40))`.  The
+  same template must still match the fresh local capture.
+- If the fresh match only shifts a few pixels (hover bob) but the cursor is
+  already inside the central half of the new match box, VexClick accepts the
+  verified pointer position and presses without another 225 ms corrective
+  glide.
+- A final 1 px hover nudge-return is sent immediately before button DOWN (no
+  sleep) so the game sees fresh mouse movement right before the press.
+- After button UP a fresh post-click probe reports the **Click execution
+  result** (“target no longer visible … visual reaction observed” or “target
+  still visible … no visible reaction yet”).  A successful `SendInput` return
+  is never treated as proof that Roblox handled the click.
+- Detailed stage logging now includes DOWN/UP flags, the cursor at the press,
+  `GetAsyncKeyState` button state and the foreground window.
 
 ## The "cursor moves but Roblox ignores the click" root causes
 
@@ -117,10 +207,10 @@ the game and local law allow it. It is not a kernel driver, service, or exploit.
 A single-file Windows executable is built locally at
 [`dist/VexClick.exe`](dist/VexClick.exe):
 
-- Version **1.2.0**, 64-bit Windows, **79,269,196 bytes**.
+- Version **1.0.1**, 64-bit Windows, **79,285,373 bytes**.
 - Standard-user manifest: `asInvoker`, `uiAccess="false"`.
 - SHA-256:
-  `BEAD4FC1F79EF8D471BCE1D275FF420CB73FFDED816EC531F111A584D213B29D`
+  `A27DC7ED654A06C3F821C5A985B1B720D4EE293B2BCFBF34378097066C64AF22`
 - The portable one-file build extracts its Python runtime into `_MEI...` in the
   current working directory and removes it on exit. Launch it from a writable
   folder.
@@ -149,8 +239,8 @@ py -3 -m venv .venv
 ```
 
 Runtime dependencies: customtkinter, keyboard, numpy, opencv-python, pillow,
-pyautogui (now used for template `locate`/`size` and the fail-safe, not for
-movement or clicks).
+pyautogui (kept only for its top-left-corner fail-safe; template matching is
+direct OpenCV and movement/clicks are SendInput).
 
 ### Rebuild and health check
 
@@ -162,9 +252,11 @@ movement or clicks).
 
 The headless self-test moves no real mouse. It checks template matching, the
 engine click stage, the `SendInput` glide-move/wobble/button contract, the
-repeat-click approach, the UIPI gate, bundled assets, writable snippet folder,
-the fail-safe, and reports process integrity (`input_backend`). A Low-integrity
-run still passes the code checks but reports `uipi_risk: true`.
+repeat-click approach, the UIPI gate, the new visibility guard (a fresh local
+capture re-finds the target, a vanished target is not clicked, no move/button
+event happens for it), bundled assets, writable snippet folder, the fail-safe,
+and reports process integrity (`input_backend`). A Low-integrity run still
+passes the code checks but reports `uipi_risk: true`.
 
 ## Quick start
 
@@ -185,27 +277,44 @@ run still passes the code checks but reports `uipi_risk: true`.
 | Match confidence | 0.80 | OpenCV correlation threshold (0.50–1.00). |
 | Click action | Left Click | Left Click, Right Click, or Double Click. |
 | Scan interval | 0.10 s | Wait after a scan that found nothing. |
-| Post-click delay | 0.50 s | Cooldown after a click (0–60 s): the delay between clicks. |
+| Post-click delay | 0.50 s | Minimum gap between clicks (0–60 s). Scanning continues while it elapses. |
 | Button hold | 0.10 s | Time between `SendInput` button down and up (0.02–1.00 s). |
 | Smooth mouse move / Relative nudge | on | Kept for UI compatibility; the 15-step glide and 1 px wobble always run. |
 | Search area | Full desktop | Whole virtual desktop or a validated custom rectangle. |
 
-## Clicking pipeline (1.2.0)
+## Clicking pipeline (1.0.1)
 
 ```text
-OpenCV match at physical screen pixel (x, y)
-  → refuse early if the window under (x, y) has higher integrity (InputBlockedError)
+full-screen capture (Win32 BitBlt, BGR)
+  → one OpenCV TM_CCOEFF_NORMED pass per template → best peak ≥ threshold
+  → FRESH confirmation capture of the matched area + 64 px (one immediate look)
+      → gone: discard the stale match, move nothing, continue scanning at once
+      → visible: use the freshly measured centre (drift allowed up to 64 px)
+  → refuse early if the window under that point has higher integrity (InputBlockedError)
   → foreground that window; verify GetForegroundWindow (TargetFocusError otherwise)
+  → fresh visibility probe again (focusing the window may have taken time)
   → SendInput glide: 15 MOUSEEVENTF_MOVE|ABSOLUTE|VIRTUALDESK moves, 0.015 s each
       (+ 8 px approach in 5 steps when the pointer already rests on the target)
-  → GetCursorPos check: within 1 px of (x, y) (CursorMoveError otherwise)
+  → GetCursorPos check: within 1 px of the fresh centre (CursorMoveError otherwise)
+  → fresh probe after the glide: gone → no button event; drifted → re-aim (max 2 corrections)
   → wobble: SendInput move to x±1 then back to x, 0.02 s + 0.05 s hover; cursor re-checked
+  → fresh probe immediately before the button
   → SendInput button down → hold (Button hold) → button up
   → log "Click sent … application handling not verified"
+  → immediately continue scanning (post-click delay is only a minimum gap between clicks)
 ```
 
 - `normalize_absolute_point()` maps virtual-desktop pixel coordinates (including
   negative multi-monitor coordinates) to the 0..65535 absolute range.
+- The match is never treated as proof that the target is still visible: every
+  pointer-moving step is preceded by a new local capture. A target that
+  disappears mid-approach raises `TargetVanishedError` *before* any button
+  event; the engine logs that the stale coordinates were discarded and
+  immediately resumes scanning (it no longer stops with `Error — see log`).
+- `confirm_match_visible()` accepts only the fresh local frame (or, for
+  injected capture functions and the self-test, a full frame that is cropped
+  exactly to the requested window); all returned coordinates are absolute
+  screen pixels.
 - Double Click repeats down/hold/up twice with an 80 ms gap.
 - A single click sends one down and one up. The up event is sent in `finally`
   if the hold sleep is interrupted. If the down fails, no up is sent.
@@ -252,14 +361,34 @@ Esc cancels it.
 
 ## How matching works
 
-- Targets match at native pixel size via normalized colour correlation
-  (`cv2.TM_CCOEFF_NORMED`), after a PyAutoGUI `locate` presence check.
 - Every loaded target is checked; the highest score at/above the threshold wins.
 - Images under 8×8 px and nearly uniform images are rejected when added.
 - Targets larger than the search area are skipped with a warning.
-- `ImageNotFoundException` is the normal "not visible" case.
-- Scan interval is the wait after a miss; post-click delay is the cooldown after
-  a click. Capture and matching time add to the cycle.
+- "Not visible" is simply no template scoring at/above the threshold in the
+  fresh frame.
+- Targets match at native pixel size via normalized colour correlation
+  (`cv2.TM_CCOEFF_NORMED`). On large frames (≥ 1.2 Mpx) a quarter-size pass
+  proposes up to 8 candidate areas per template and only those are scored at
+  full resolution; the returned score is the exact full-resolution value.
+  Small frames use the straight full-resolution pass. There is no PyScreeze
+  presence pass any more.
+- A hit must pass the fresh-visibility check: a new capture of the match
+  rectangle + 64 px must still contain the target.  Detection is strict (full
+  user confidence); confirming an already detected target after the cursor
+  arrives uses the hover-tolerant floor `max(0.30, confidence * 0.40)` because
+  the hover highlight can lower correlation sharply.  Present → use the
+  freshly measured centre (the bubble may drift). If the local window misses,
+  one immediate fresh full-frame re-lookup re-localises the target and uses
+  the NEW centre; if it really is gone → stale coordinates discarded, no
+  pointer move.
+- Scan interval is the wait after a miss; post-click delay is the minimum gap
+  between clicks. A match seen during the cooldown is skipped and scanning
+  continues; it is never held and confirmed after the wait. Capture and
+  matching time add to the cycle.
+- Fresh confirmation re-scores only the template that produced the candidate.
+- `capture_region_bgr()` copies only the requested region with Win32
+  `BitBlt`/`GetDIBits` (a few ms for a verification window, ~70 ms for the
+  whole virtual desktop here) and falls back to Pillow if that path fails.
 
 ## Troubleshooting
 
@@ -271,7 +400,11 @@ Esc cancels it.
 - **`TargetFocusError`:** the window could not be made foreground; nothing was
   clicked.
 - **Shop / Index / x2 bubble do nothing but Roblox's pause menu works:** upgrade
-  to 1.2.0 — 1.1.0 used `SetCursorPos` which Roblox's game UI ignores.
+  to 1.2.0 or later — 1.1.0 used `SetCursorPos` which Roblox's game UI ignores.
+- **Target disappears before the click is executed:** the log reports "stale
+  coordinates discarded; rescanning now". This is an ordinary race for a
+  short-lived button: nothing was clicked for that capture and scanning
+  continues immediately. It is not an error and never moves to the old spot.
 - **Target not found:** recapture at the current resolution/scaling and ensure
   the search area covers it.
 - **Focus stolen by the user:** VexClick re-checks for each click. The target
@@ -282,29 +415,71 @@ Esc cancels it.
 ```text
 VexClick/
 ├── main.py                    # GUI, matcher, Win32 SendInput backend, clicker, engine
-├── dist/VexClick.exe          # 1.2.0 build (Low-labelled in this workspace)
+├── dist/VexClick.exe          # 1.0.1 build (Low-labelled in this workspace)
 ├── run_normal_integrity.bat   # starts %LOCALAPPDATA%\VexClick\VexClick.exe (Medium)
 ├── VexClick.spec, build.bat   # PyInstaller one-file recipe
 ├── requirements.txt / requirements-build.txt
 ├── run.bat                    # source-mode launcher (venv)
-├── packaging/version_info.txt # 1.2.0.0
+├── packaging/version_info.txt # 1.0.1.0
 ├── assets/, docs/dashboard.png
-├── tests/ test_core.py, test_gui.py, gui_scenarios.py
+├── tests/ test_core.py, test_gui.py, gui_scenarios.py,
+│          test_visibility_freshness.py, fixtures/ (real x2 bubble screenshots)
 └── _artifacts/                # live diagnostics, logs and screenshots (git-ignored)
 ```
 
 ## Tests and verification
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-**75 passed** (65 core + 10 GUI scenarios in fresh processes). Core tests
-include: validation, matching, engine events, glide steps, cursor verification,
-target activation, higher/unreadable-integrity refusal, `SendInput` failure
-propagation, guaranteed button-up, configurable hold, stage logging, absolute
-coordinate normalisation for multi-monitor virtual-screen round-trips, frozen
-paths, and the packaged self-test contract.
+**98 passed** (65 original core + 23 visibility tests + 10 GUI scenarios in
+fresh processes). The new file `tests/test_visibility_freshness.py` pins the
+1.0.1 behaviour:
+
+- the real purple finger **x2** screenshot (`tests/fixtures/`) matches at
+  (1303, 396) with score 0.6347 and is re-localized 13 px right / 9 px down
+  from a brand-new local capture;
+- a fresh capture where the bubble was painted out returns `None`; the engine
+  then calls no clicker and (on the next scan) logs "stale coordinates
+  discarded", keeping running;
+- when the target moved between the scan and the confirmation capture, the
+  engine clicks the fresh centre (550, 410), never the old one (590, 360);
+- a target that stays visible is clicked without any disappearance wait;
+- the clicker guard aborts before any move when the probe returns `None`,
+  aborts after the glide with no button event when the target vanishes, and
+  re-aims to the freshly measured point when the target drifted;
+- a real-time replay in which the bubble is visible for only 1.0 s: the first
+  pointer move happens at ~0.2 s and the button down at ~0.52 s, both while the
+  bubble is on screen.
+- an end-to-end real-screen replay (real Win32 GDI capture, six real templates,
+  real engine and clicker with a recording input platform, x2 window visible
+  for only 0.75 s): first move at 235 ms, button down at 555 ms, button up at
+  656 ms — the target at centre (1166, 481) was clicked while visible.
+- six real x2 templates on a 1920×1080 frame still pick the same exact best
+  match (alt4 at centre (966, 521), score 0.6364) and the short-lived replay
+  (visible only 0.75 s) now clicks at ~0.06 s move / ~0.37 s button down;
+  forcing the old full six-template scan misses that 0.75 s window and loops;
+- a target that moved beyond the ±64 px verification window is immediately
+  re-localized by a fresh full-frame lookup and clicked at its new centre
+  (930, 620), not the old one (590, 360);
+- after a click, a target that stays visible for only a moment during the
+  cooldown is skipped rather than held, aged and confirmed after a wait; no
+  stale-coordinates warning is produced.
+- clean-versus-hover Shop crops pin the false disappearance: strict 0.80
+  detection returns `None` on the hovered capture, while
+  `hover_confirmation_confidence(0.80)` + a fresh local confirmation accepts
+  the same still-visible button.
+- guard tests verify the small-hover-drift path, DOWN/UP detail logs,
+  `GetAsyncKeyState` state, and both post-click result messages.
+
+Local before/after evidence (not committed, git-ignored): the scripts
+`_artifacts/replay_visible_click.py` and `_artifacts/replay_baseline_visible.py`
+replay the same 1920×1080 bubble screenshot against the fixed code and the
+pre-fix `git HEAD` code. New: first move ~0.20 s, button down ~0.52 s. Old:
+first move ~353 ms, button down ~655 ms (with an in-memory capture; a real
+3840×1080 frame adds ~100 ms capture and the old double correlation was
+~610–640 ms instead of the new ~310–325 ms).
 
 Live checks at Medium integrity (base Python, source 1.2.0):
 
@@ -319,12 +494,31 @@ Live checks at Medium integrity (base Python, source 1.2.0):
 | Cursor diagnostics | `GetCursorPos` tracked every `SetCursorPos`/SendInput sample; no centre lock/recentring; clip = full desktop |
 | Low `.venv` Python vs Roblox | UIPI refusal; new `InputBlockedError` message instead of silent loss |
 
-Frozen exe self-tests:
+Previous (1.2.0) frozen exe self-tests:
 
 - `%LOCALAPPDATA%\VexClick\VexClick.exe` → `ok: true`, version 1.2.0,
   integrity `Medium (0x2000)`, `uipi_risk: false`, backend
   `Win32 SendInput (glide MOVE|ABSOLUTE + buttons)`.
 - `dist\VexClick.exe` (in-place) → `ok: true`, Low (0x1000), `uipi_risk: true`.
+
+1.0.1 rebuild self-tests (current):
+
+- `%LOCALAPPDATA%\VexClick\VexClick.exe` → `ok: true`, version 1.0.1,
+  frozen, integrity `Medium (0x2000)`, `uipi_risk: false`, and
+  `visibility_guard: {ok: true, rechecked_center: [180, 115],
+  vanished_is_none: true, moves_after_vanished: 0,
+  buttons_after_vanished: 0}`.
+- `dist\VexClick.exe` → `ok: true`, version 1.0.1, Low (0x1000),
+  `uipi_risk: true`; same visibility-guard result.
+- Both files SHA-256
+  `A27DC7ED654A06C3F821C5A985B1B720D4EE293B2BCFBF34378097066C64AF22`
+  (79,285,373 bytes).
+
+The visibility bug was verified by replay of the real x2 screenshot (the
+pointer is recorded by a fake platform, so the live cursor was not moved).
+The actual Roblox client was not clicked during this verification because a
+game was in active use on the desktop; the frozen exe was checked with its
+headless `--self-test` only.
 
 **Not verified or not supported:** exclusive fullscreen, a classic windowed
 (non-maximized) Roblox layout, the user's exact High-integrity reproduction of

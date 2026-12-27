@@ -12,6 +12,7 @@ the Tk main thread via a thread-safe queue.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import math
 import os
@@ -28,6 +29,11 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog
 from typing import Any, Literal
+
+if sys.platform == "win32":
+    from ctypes import wintypes as _wintypes
+else:  # pragma: no cover - VexClick is a Windows application
+    _wintypes = None
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +71,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageOps, ImageTk
 pyautogui.FAILSAFE = True
 
 APP_NAME = "VexClick"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.0.1"
 
 
 def _runtime_directories() -> tuple[Path, Path]:
@@ -128,6 +134,36 @@ MIN_BUTTON_HOLD_SECONDS = 0.02
 MAX_BUTTON_HOLD_SECONDS = 1.00
 CLICK_FOCUS_TIMEOUT_SECONDS = 0.45
 DOUBLE_CLICK_INTERVAL = 0.08
+# How far a target may drift from its last matched rectangle and still be
+# re-localized by one fresh, local verification capture.  Anything further
+# away counts as "gone": the stale coordinates are discarded and the normal
+# full scan looks for it again.
+TARGET_VERIFY_MARGIN_PIXELS = 64
+# A target can change appearance while the pointer hovers over it (RGBA
+# highlight/scale animation).  Detection still uses the user's full confidence
+# threshold so new targets are found strictly.  Confirming an already detected
+# target after the pointer arrived is allowed a lower "still there" floor:
+# measured Shop-button correlation drops from 1.000 to 0.487 on hover, while
+# a really vanished target matches far below this floor.  The confirmation
+# still requires a fresh capture, the same template, and the peak inside the
+# local verification window.
+HOVER_CONFIRM_CONFIDENCE_FLOOR = 0.30
+HOVER_CONFIRM_CONFIDENCE_RATIO = 0.40
+# Multi-template scans on a real desktop are expensive: a full 3840 x 1080
+# TM_CCOEFF_NORMED pass costs roughly 0.1-0.2 s per template.  With the six
+# bubble images a scan took ~1.0 s, so the frame was already old when the
+# fresh visibility capture ran.  For large frames the expensive full-res pass
+# is therefore applied only to a few candidate areas suggested by a
+# quarter-size pass.  The final score is still the exact full-res score.
+COARSE_SEARCH_MIN_FRAME_PIXELS = 1_200_000
+COARSE_SEARCH_DOWNSCALE = 4
+COARSE_SEARCH_MIN_TEMPLATE_SIDE = 48
+COARSE_SEARCH_GATE_MARGIN = 0.30
+COARSE_SEARCH_MAX_CANDIDATES = 8
+COARSE_SEARCH_REFINE_PAD = COARSE_SEARCH_DOWNSCALE * 3 + 2
+# A target that is still moving is followed for a couple of small corrective
+# glides at most; VexClick never chases it forever.
+CLICK_AIM_CORRECTIONS = 2
 MIN_TEMPLATE_SIZE = 8
 MIN_SELECTION_SIZE = 8
 MAX_TARGETS = 50
@@ -447,7 +483,8 @@ def capture_screen_rgb(region: ScreenRegion | None = None) -> Image.Image:
             image = ImageGrab.grab(bbox=bounds.bbox, all_screens=True)
         else:
             image = ImageGrab.grab(bbox=bounds.bbox)
-        image = image.convert("RGB")
+        if image.mode != "RGB":
+            image = image.convert("RGB")
     except Exception as exc:
         raise RuntimeError(f"screen capture failed ({exc})") from exc
     if image.size != bounds.size:
@@ -459,8 +496,143 @@ def capture_screen_rgb(region: ScreenRegion | None = None) -> Image.Image:
 
 
 def capture_region_bgr(region: ScreenRegion) -> np.ndarray:
-    """Capture *region* as a contiguous OpenCV-style BGR array."""
-    return np.asarray(capture_screen_rgb(region), dtype=np.uint8)[:, :, ::-1].copy()
+    """Capture *region* as a contiguous OpenCV-style BGR array.
+
+    On Windows a BitBlt/GetDIBits capture of just *region* is used when
+    possible.  Pillow's ``ImageGrab`` captures the whole virtual desktop even
+    when a tiny bbox is requested (about 55 ms here), while GDI copies only
+    the requested pixels (a few milliseconds for a verification window).  If
+    the native path is unavailable the Pillow path below is used unchanged.
+    """
+    if sys.platform == "win32":
+        try:
+            return _capture_region_bgr_gdi(region)
+        except Exception:
+            pass  # fall back to the portable Pillow path
+    rgb = np.asarray(capture_screen_rgb(region), dtype=np.uint8)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+if sys.platform == "win32":
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", _wintypes.DWORD),
+            ("biWidth", _wintypes.LONG),
+            ("biHeight", _wintypes.LONG),
+            ("biPlanes", _wintypes.WORD),
+            ("biBitCount", _wintypes.WORD),
+            ("biCompression", _wintypes.DWORD),
+            ("biSizeImage", _wintypes.DWORD),
+            ("biXPelsPerMeter", _wintypes.LONG),
+            ("biYPelsPerMeter", _wintypes.LONG),
+            ("biClrUsed", _wintypes.DWORD),
+            ("biClrImportant", _wintypes.DWORD),
+        ]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", _wintypes.DWORD * 3)]
+
+    _gdi_capture_user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _gdi_capture_gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    _gdi_capture_user32.GetDC.argtypes = [_wintypes.HWND]
+    _gdi_capture_user32.GetDC.restype = _wintypes.HDC
+    _gdi_capture_user32.ReleaseDC.argtypes = [_wintypes.HWND, _wintypes.HDC]
+    _gdi_capture_user32.ReleaseDC.restype = ctypes.c_int
+    _gdi_capture_gdi32.CreateCompatibleDC.argtypes = [_wintypes.HDC]
+    _gdi_capture_gdi32.CreateCompatibleDC.restype = _wintypes.HDC
+    _gdi_capture_gdi32.CreateCompatibleBitmap.argtypes = [
+        _wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    _gdi_capture_gdi32.CreateCompatibleBitmap.restype = _wintypes.HBITMAP
+    _gdi_capture_gdi32.SelectObject.argtypes = [_wintypes.HDC, _wintypes.HGDIOBJ]
+    _gdi_capture_gdi32.SelectObject.restype = _wintypes.HGDIOBJ
+    _gdi_capture_gdi32.BitBlt.argtypes = [
+        _wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        _wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        _wintypes.DWORD,
+    ]
+    _gdi_capture_gdi32.BitBlt.restype = _wintypes.BOOL
+    _gdi_capture_gdi32.GetDIBits.argtypes = [
+        _wintypes.HDC,
+        _wintypes.HBITMAP,
+        _wintypes.UINT,
+        _wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        _wintypes.UINT,
+    ]
+    _gdi_capture_gdi32.GetDIBits.restype = ctypes.c_int
+    _gdi_capture_gdi32.DeleteObject.argtypes = [_wintypes.HGDIOBJ]
+    _gdi_capture_gdi32.DeleteObject.restype = _wintypes.BOOL
+    _gdi_capture_gdi32.DeleteDC.argtypes = [_wintypes.HDC]
+    _gdi_capture_gdi32.DeleteDC.restype = _wintypes.BOOL
+
+
+def _capture_region_bgr_gdi(region: ScreenRegion) -> np.ndarray:
+    """Copy exactly *region* from the desktop with a single BitBlt.
+
+    Returns a contiguous BGR ``uint8`` array of the requested physical pixel
+    size.  The caller falls back to Pillow on any failure.
+    """
+    if sys.platform != "win32":  # pragma: no cover - Windows only
+        raise OSError("GDI capture is only available on Windows")
+    width, height = int(region.width), int(region.height)
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid capture region: {region.describe()}")
+    screen_dc = _gdi_capture_user32.GetDC(None)
+    if not screen_dc:
+        raise OSError("GetDC(NULL) returned no device context")
+    memory_dc = None
+    bitmap = None
+    previous = None
+    try:
+        memory_dc = _gdi_capture_gdi32.CreateCompatibleDC(screen_dc)
+        if not memory_dc:
+            raise OSError("CreateCompatibleDC failed")
+        bitmap = _gdi_capture_gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+        if not bitmap:
+            raise OSError(f"CreateCompatibleBitmap({width} x {height}) failed")
+        previous = _gdi_capture_gdi32.SelectObject(memory_dc, bitmap)
+        # SRCCOPY | CAPTUREBLT: copy the composed desktop, including layered UI.
+        if not _gdi_capture_gdi32.BitBlt(
+            memory_dc, 0, 0, width, height, screen_dc, region.left, region.top,
+            0x00CC0020 | 0x40000000,
+        ):
+            raise OSError(
+                f"BitBlt for {region.describe()} failed: "
+                f"{_win_error_text(ctypes.get_last_error())}"
+            )
+        info = _BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height  # negative: top-down rows
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0  # BI_RGB
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        lines = _gdi_capture_gdi32.GetDIBits(
+            memory_dc, bitmap, 0, height, buffer, ctypes.byref(info), 0
+        )
+        if lines != height:
+            raise OSError(f"GetDIBits copied {lines} of {height} rows")
+        bgra = np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 4)
+        return bgra[:, :, :3].copy()
+    finally:
+        if memory_dc and previous:
+            _gdi_capture_gdi32.SelectObject(memory_dc, previous)
+        if bitmap:
+            _gdi_capture_gdi32.DeleteObject(bitmap)
+        if memory_dc:
+            _gdi_capture_gdi32.DeleteDC(memory_dc)
+        _gdi_capture_user32.ReleaseDC(None, screen_dc)
 
 
 def load_template(path: Path) -> LoadedTemplate:
@@ -543,6 +715,86 @@ def parse_region_fields(values: dict[str, str], desktop: ScreenRegion) -> Screen
     return region
 
 
+def _exact_template_peak(
+    frame_bgr: np.ndarray, template_bgr: np.ndarray
+) -> tuple[float, int, int] | None:
+    """Return ``(score, left, top)`` of the full-resolution correlation peak."""
+    try:
+        result = cv2.matchTemplate(frame_bgr, template_bgr, cv2.TM_CCOEFF_NORMED)
+    except cv2.error:
+        return None
+    result = np.nan_to_num(result, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, max_value, _, max_location = cv2.minMaxLoc(result)
+    return float(max_value), int(max_location[0]), int(max_location[1])
+
+
+def _coarse_candidate_peak(
+    frame_bgr: np.ndarray,
+    template: LoadedTemplate,
+    coarse_frame: np.ndarray,
+    confidence: float,
+) -> tuple[float, int, int] | None:
+    """Cheap localisation on a downscaled frame, exact scoring at full size.
+
+    The coarse pass only proposes where to look; it is never used as the
+    score.  Every candidate is re-matched against the untouched full-resolution
+    frame with the same ``TM_CCOEFF_NORMED`` metric and the returned value is
+    that exact score.  This keeps colour-template recognition and the
+    confidence threshold unchanged while removing most of the per-template
+    full-frame work when several target images are loaded.
+    """
+    scale = COARSE_SEARCH_DOWNSCALE
+    frame_h, frame_w = frame_bgr.shape[:2]
+    small_w, small_h = template.width // scale, template.height // scale
+    if small_w < 8 or small_h < 8:
+        return _exact_template_peak(frame_bgr, template.image_bgr)
+    try:
+        small_template = cv2.resize(
+            template.image_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA
+        )
+        scores = cv2.matchTemplate(coarse_frame, small_template, cv2.TM_CCOEFF_NORMED)
+    except cv2.error:
+        return _exact_template_peak(frame_bgr, template.image_bgr)
+    scores = np.nan_to_num(scores, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    gate = max(0.15, confidence - COARSE_SEARCH_GATE_MARGIN)
+    work = scores.copy()
+    suppress = max(2, min(small_w, small_h) // 3)
+    peaks: list[tuple[int, int]] = []
+    for _ in range(COARSE_SEARCH_MAX_CANDIDATES):
+        _, peak_score, _, peak_location = cv2.minMaxLoc(work)
+        if peak_score < gate:
+            break
+        peaks.append((int(peak_location[0]), int(peak_location[1])))
+        left = max(0, peak_location[0] - suppress)
+        top = max(0, peak_location[1] - suppress)
+        work[
+            top : peak_location[1] + suppress + 1,
+            left : peak_location[0] + suppress + 1,
+        ] = -1.0
+
+    best: tuple[float, int, int] | None = None
+    seen: set[tuple[int, int]] = set()
+    pad = COARSE_SEARCH_REFINE_PAD
+    for coarse_left, coarse_top in peaks:
+        x0 = max(0, coarse_left * scale - pad)
+        y0 = max(0, coarse_top * scale - pad)
+        x1 = min(frame_w, coarse_left * scale + template.width + pad)
+        y1 = min(frame_h, coarse_top * scale + template.height + pad)
+        if x1 - x0 < template.width or y1 - y0 < template.height:
+            continue
+        refined = _exact_template_peak(frame_bgr[y0:y1, x0:x1], template.image_bgr)
+        if refined is None:
+            continue
+        score, rel_left, rel_top = refined
+        left, top = x0 + rel_left, y0 + rel_top
+        if (left, top) in seen:
+            continue
+        seen.add((left, top))
+        if best is None or score > best[0]:
+            best = (score, left, top)
+    return best
+
+
 def find_best_match(
     frame_bgr: np.ndarray,
     templates: Sequence[LoadedTemplate],
@@ -550,66 +802,167 @@ def find_best_match(
     region: ScreenRegion,
     *,
     should_stop: Callable[[], bool] | None = None,
+    allow_below_min_confidence: bool = False,
 ) -> MatchResult | None:
     """Find the highest-scoring target at or above *confidence*.
 
-    PyAutoGUI's OpenCV-backed ``locate`` performs the presence check and raises
-    ``ImageNotFoundException`` for an ordinary miss — that exception is the
-    "not on screen" result, not an error.  PyScreeze returns the first match in
-    raster order, not the best one, so after a positive presence check OpenCV
-    computes the full correlation map to get the true peak location and score.
-    That also lets the strongest candidate win when several targets are visible.
-    Because PyScreeze uses a strict ``>`` comparison, its threshold is capped
-    just below 1.0; the exact inclusive threshold check is performed here.
+    Every score is the exact full-resolution OpenCV ``TM_CCOEFF_NORMED``
+    correlation peak.  On a large desktop a single full pass costs roughly
+    0.1-0.2 s per template; with several target images loaded the screenshot
+    went stale while it was still being searched (the x2 bubble was then gone
+    in the fresh verification capture).  For large frames a quarter-size pass
+    now proposes a few candidate areas and only those are scored at full
+    resolution; small frames keep the straight full-resolution pass.  The
+    metric, threshold and (for the retained candidates) the returned peak are
+    the same as before, and multiple templates still compete on exact score.
     """
     if not templates:
         return None
-    confidence = max(MIN_CONFIDENCE, min(1.0, float(confidence)))
-    locate_confidence = min(confidence, 0.9999)
+    low = 0.0 if allow_below_min_confidence else MIN_CONFIDENCE
+    confidence = max(low, min(1.0, float(confidence)))
     frame_h, frame_w = frame_bgr.shape[:2]
     best: MatchResult | None = None
+
+    coarse_frame: np.ndarray | None = None
+    if frame_w * frame_h >= COARSE_SEARCH_MIN_FRAME_PIXELS:
+        try:
+            coarse_frame = cv2.resize(
+                frame_bgr,
+                (
+                    max(1, frame_w // COARSE_SEARCH_DOWNSCALE),
+                    max(1, frame_h // COARSE_SEARCH_DOWNSCALE),
+                ),
+                interpolation=cv2.INTER_AREA,
+            )
+        except cv2.error:
+            coarse_frame = None
 
     for template in templates:
         if should_stop is not None and should_stop():
             return None
         if template.width > frame_w or template.height > frame_h:
             continue
-        try:
-            box = pyautogui.locate(
-                template.image_bgr,
-                frame_bgr,
-                confidence=locate_confidence,
-                grayscale=False,
+        if (
+            coarse_frame is not None
+            and min(template.width, template.height) >= COARSE_SEARCH_MIN_TEMPLATE_SIDE
+        ):
+            peak = _coarse_candidate_peak(
+                frame_bgr, template, coarse_frame, confidence
             )
-        except pyautogui.ImageNotFoundException:
-            continue  # normal result: this target is not visible right now
-        except ValueError:
+        else:
+            peak = _exact_template_peak(frame_bgr, template.image_bgr)
+        if peak is None:
             continue
-        if box is None:
-            continue
-        width, height = int(box[2]), int(box[3])
-        try:
-            result = cv2.matchTemplate(
-                frame_bgr, template.image_bgr, cv2.TM_CCOEFF_NORMED
-            )
-        except cv2.error:
-            continue
-        result = np.nan_to_num(result, nan=-1.0, posinf=-1.0, neginf=-1.0)
-        _, max_value, _, max_location = cv2.minMaxLoc(result)
+        max_value, rel_left, rel_top = peak
         score = max(0.0, min(1.0, float(max_value)))
         if score + 1e-6 < confidence:
-            continue  # handles the capped locate threshold at 1.00
-        rel_left, rel_top = int(max_location[0]), int(max_location[1])
+            continue
         if best is None or score > best.confidence:
             best = MatchResult(
                 path=template.path,
                 confidence=score,
                 left=region.left + rel_left,
                 top=region.top + rel_top,
-                width=width,
-                height=height,
+                width=template.width,
+                height=template.height,
             )
     return best
+
+
+def match_verification_region(
+    match: MatchResult,
+    bounds: ScreenRegion,
+    margin: int = TARGET_VERIFY_MARGIN_PIXELS,
+) -> ScreenRegion:
+    """Return the part of *bounds* to recapture for re-checking *match*.
+
+    The matched rectangle plus a small margin lets a live target drift a few
+    pixels while it is re-localized.  A target that is further away is treated
+    as gone: the stale coordinates are discarded and the ordinary full scan
+    finds it again at its new location.
+    """
+    margin = max(0, int(margin))
+    left = max(bounds.left, match.left - margin)
+    top = max(bounds.top, match.top - margin)
+    right = min(bounds.right, match.left + match.width + margin)
+    bottom = min(bounds.bottom, match.top + match.height + margin)
+    return ScreenRegion(left, top, max(0, right - left), max(0, bottom - top))
+
+
+def hover_confirmation_confidence(confidence: float) -> float:
+    """Lower 'still there' threshold for an already-detected hovered target.
+
+    Detection of new targets keeps the user's confidence.  This floor is only
+    used when re-checking the same template around the same target after the
+    pointer has moved onto it (the hover highlight can drop correlation a lot:
+    the in-game Shop button measured 1.000 -> 0.487).
+    """
+    return min(
+        confidence,
+        max(HOVER_CONFIRM_CONFIDENCE_FLOOR, confidence * HOVER_CONFIRM_CONFIDENCE_RATIO),
+    )
+
+
+def confirm_match_visible(
+    expected: MatchResult,
+    templates: Sequence[LoadedTemplate],
+    confidence: float,
+    bounds: ScreenRegion,
+    capture_fn: Callable[[ScreenRegion], np.ndarray],
+    *,
+    margin: int = TARGET_VERIFY_MARGIN_PIXELS,
+    should_stop: Callable[[], bool] | None = None,
+    verification_confidence: float | None = None,
+) -> MatchResult | None:
+    """Recapture *now* and locate the target again in the fresh pixels.
+
+    Returns the match found in the new capture (its coordinates may have moved
+    a little inside the verification window) or ``None`` when the target is no
+    longer visible.  No waiting for a disappearance ever happens here: this
+    is a single immediate capture of the matched area plus the margin.
+
+    Only the template that produced *expected* is re-scored: this is a
+    confirmation of that candidate, not a second multi-target search.
+
+    ``verification_confidence`` can be lower than the detection threshold when
+    the pointer already hovers the target and its appearance is highlighted.
+    The capture is still fresh and the exact same template must match inside
+    the local window.
+    """
+    roi = match_verification_region(expected, bounds, margin)
+    if roi.width < MIN_TEMPLATE_SIZE or roi.height < MIN_TEMPLATE_SIZE:
+        return None
+    frame = capture_fn(roi)
+    if (
+        not isinstance(frame, np.ndarray)
+        or frame.ndim != 3
+        or frame.shape[2] < 3
+    ):
+        raise ValueError("visibility capture returned an unexpected image format")
+    frame_h, frame_w = frame.shape[:2]
+    if (frame_w, frame_h) != roi.size:
+        # Some capture callables always return the whole search area (tests do
+        # this, and older backends may).  Accept that, but crop exactly the
+        # requested window so absolute screen coordinates stay correct.
+        if (frame_w, frame_h) != bounds.size:
+            raise ValueError(
+                f"visibility capture returned {frame_w} x {frame_h} px; "
+                f"expected {roi.width} x {roi.height} px for {roi.describe()}"
+            )
+        frame = frame[
+            roi.top - bounds.top : roi.bottom - bounds.top,
+            roi.left - bounds.left : roi.right - bounds.left,
+        ]
+    matching = [template for template in templates if template.path == expected.path]
+    limit = confidence if verification_confidence is None else verification_confidence
+    return find_best_match(
+        frame,
+        matching or templates,
+        limit,
+        roi,
+        should_stop=should_stop,
+        allow_below_min_confidence=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -637,8 +990,6 @@ INTEGRITY_MEDIUM_RID = 0x2000
 INTEGRITY_HIGH_RID = 0x3000
 
 if sys.platform == "win32":
-    from ctypes import wintypes as _wintypes
-
     class _MOUSEINPUT(ctypes.Structure):
         _fields_ = [
             ("dx", _wintypes.LONG),
@@ -757,8 +1108,6 @@ if sys.platform == "win32":
     _input_advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
     _input_advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, _wintypes.DWORD]
     _input_advapi32.GetSidSubAuthority.restype = ctypes.POINTER(_wintypes.DWORD)
-else:  # pragma: no cover - VexClick is a Windows application
-    _wintypes = None
 
 
 class MouseInputError(RuntimeError):
@@ -775,6 +1124,15 @@ class CursorMoveError(MouseInputError):
 
 class TargetFocusError(MouseInputError):
     """The window under the click point could not be made foreground."""
+
+
+class TargetVanishedError(MouseInputError):
+    """The target left the screen before the click could be delivered.
+
+    This is an ordinary race with a short-lived UI element, not a broken
+    input backend: the engine discards the stale coordinates and keeps
+    scanning immediately.
+    """
 
 
 def integrity_level_name(rid: int | None) -> str:
@@ -1038,6 +1396,19 @@ class WindowsInputPlatform:
             flag, action=f"{button} button {'down' if down else 'up'}"
         )
 
+    def button_state(self, button: str) -> bool | None:
+        """Return whether Windows currently reports *button* as logically down."""
+        if sys.platform != "win32":
+            return None
+        virtual_key = {"left": 0x01, "right": 0x02}.get(button)
+        if virtual_key is None:
+            return None
+        try:
+            state = int(ctypes.windll.user32.GetAsyncKeyState(virtual_key)) & 0xFFFF
+        except Exception:
+            return None
+        return bool(state & 0x8000)
+
     def cursor_position(self) -> tuple[int, int]:
         """Read the system cursor position with GetCursorPos."""
         if sys.platform != "win32":
@@ -1212,14 +1583,48 @@ class PyAutoGUIClicker:
             )
         return px, py
 
-    def _click_button(self, button: str) -> None:
+    def _button_state(self, button: str) -> bool | None:
+        probe = getattr(self._platform, "button_state", None)
+        if not callable(probe):
+            return None
+        try:
+            return bool(probe(button))
+        except Exception:
+            return None
+
+    def _click_button(
+        self, button: str, x: int | None = None, y: int | None = None
+    ) -> None:
+        down_flag = (
+            MOUSEEVENTF_LEFTDOWN if button == "left" else MOUSEEVENTF_RIGHTDOWN
+        )
+        up_flag = MOUSEEVENTF_LEFTUP if button == "left" else MOUSEEVENTF_RIGHTUP
         self._platform.send_button(button, True)
         try:
             self._emit(f"Mouse button down: {button} (SendInput).")
+            down_state = self._button_state(button)
+            try:
+                cursor_at_down = self._platform.cursor_position()
+            except Exception:
+                cursor_at_down = "unavailable"
+            self._emit(
+                f"Click stage: DOWN accepted by SendInput (1/1 event, "
+                f"dwFlags=0x{down_flag:04X}); cursor={cursor_at_down} "
+                f"requested=({x}, {y}); button_down_state="
+                f"{down_state if down_state is not None else 'unknown'}; "
+                f"foreground={self._safe_foreground_description()}."
+            )
             self._sleep(self.hold_seconds)
         finally:
             self._platform.send_button(button, False)
             self._emit(f"Mouse button up: {button} (SendInput).")
+            up_state = self._button_state(button)
+            self._emit(
+                f"Click stage: UP accepted by SendInput (1/1 event, "
+                f"dwFlags=0x{up_flag:04X}); button_down_state="
+                f"{up_state if up_state is not None else 'unknown'}; "
+                f"foreground={self._safe_foreground_description()}."
+            )
 
     def _glide(self, sx: int, sy: int, x: int, y: int, steps: int) -> None:
         """Walk from (sx, sy) to (x, y) with *steps* small SendInput MOVE events."""
@@ -1230,7 +1635,109 @@ class PyAutoGUIClicker:
             )
             self._sleep(CLICK_GLIDE_STEP_SECONDS)
 
-    def click(self, x: int, y: int, click_type: str, smooth: bool) -> None:
+    @staticmethod
+    def _probe_target(
+        locate_target: Callable[[], Sequence[int] | None], x: int, y: int
+    ) -> tuple[int, int, int | None, int | None]:
+        """Read the target's fresh centre (and size); abort when it vanished.
+
+        The engine probe returns ``(centre_x, centre_y, width, height)`` from
+        the fresh match rectangle.  Two-value probes are kept supported for
+        simple callers/tests that only know the centre.
+        """
+        point = locate_target()
+        if point is None:
+            raise TargetVanishedError(
+                f"The target at ({x}, {y}) is no longer visible in the fresh "
+                "capture; its stale coordinates were discarded and no mouse "
+                "button was pressed."
+            )
+        fx, fy = int(point[0]), int(point[1])
+        fw = int(point[2]) if len(point) >= 4 else None
+        fh = int(point[3]) if len(point) >= 4 else None
+        return fx, fy, fw, fh
+
+    @staticmethod
+    def _pointer_inside_fresh_target(
+        px: int,
+        py: int,
+        fx: int,
+        fy: int,
+        fw: int | None,
+        fh: int | None,
+    ) -> bool:
+        """True when the pointer is safely inside the freshly matched box.
+
+        Hover animation makes the best-match rectangle jitter a few pixels
+        after the glide ends.  Re-gliding for that tiny shift costs another
+        225 ms and can burn the remaining lifetime of a floating button.  If
+        the pointer is already inside the central half of the freshly
+        verified target rectangle, the press is valid at the pointer's
+        current position without another glide.
+        """
+        if fw is None or fh is None or fw <= 0 or fh <= 0:
+            return False
+        return (
+            abs(px - fx) <= max(2, int(fw * 0.25))
+            and abs(py - fy) <= max(2, int(fh * 0.25))
+        )
+
+    def _follow_target(
+        self,
+        locate_target: Callable[[], Sequence[int] | None],
+        x: int,
+        y: int,
+        target: ClickTargetInfo | None,
+    ) -> tuple[int, int, ClickTargetInfo | None]:
+        """Keep aiming at a visible target that drifted during the approach.
+
+        Each iteration takes a brand-new capture.  When it still shows the
+        target at (x, y) the verified pointer is already there and the caller
+        may continue.  When the target moved a little, the freshly measured
+        centre becomes the new aim point and the glide is corrected.  A
+        ``None`` probe result means it disappeared: the stale aim is dropped
+        before any button event is sent.
+        """
+        for _attempt in range(CLICK_AIM_CORRECTIONS + 1):
+            fx, fy, fw, fh = self._probe_target(locate_target, x, y)
+            if abs(fx - x) <= 1 and abs(fy - y) <= 1:
+                return x, y, target
+            if self._pointer_inside_fresh_target(x, y, fx, fy, fw, fh):
+                self._emit(
+                    f"Target shifted slightly to ({fx}, {fy}) but the pointer "
+                    f"at ({x}, {y}) is still inside its fresh match box; "
+                    "clicking without another glide."
+                )
+                return x, y, target
+            self._emit(f"Target moved to ({fx}, {fy}) while aiming; following it.")
+            sx, sy = x, y  # the cursor was verified at the old aim point
+            x, y = fx, fy
+            target = self._ensure_clickable_target(x, y)
+            self._glide(sx, sy, x, y, CLICK_GLIDE_STEPS)
+            self._failsafe_check()
+            self._verify_cursor(x, y, "the target-tracking glide")
+        raise TargetVanishedError(
+            f"The target kept moving around ({x}, {y}) during the approach; "
+            "its stale coordinates were discarded and no mouse button was pressed."
+        )
+
+    def click(
+        self,
+        x: int,
+        y: int,
+        click_type: str,
+        smooth: bool,
+        *,
+        locate_target: Callable[[], Sequence[int] | None] | None = None,
+    ) -> None:
+        """Click at the visible target centre.
+
+        When *locate_target* is supplied it is called before the pointer is
+        moved (and again after the glide and hover) to confirm from a brand-new
+        capture that the target is still on screen.  It returns the current
+        centre, or ``None`` when the target has disappeared.  Disappearance is
+        never waited for: it can only cancel a click, never enable one.
+        """
         if click_type not in ("left", "right", "double"):
             raise ValueError(f"Unsupported click type: {click_type!r}")
         x, y = int(x), int(y)
@@ -1240,6 +1747,17 @@ class PyAutoGUIClicker:
         # window under the image match the foreground window.  Activating an
         # inactive window consumes one click, so this has to happen first.
         target = self._ensure_clickable_target(x, y)
+
+        # The match coordinates came from a screenshot taken before the window
+        # checks above.  Re-read the target's centre from one fresh capture
+        # now: an already-vanished target must never move the pointer, and a
+        # target that drifted slightly gets its latest coordinates.
+        if locate_target is not None:
+            fx, fy, _fw, _fh = self._probe_target(locate_target, x, y)
+            if abs(fx - x) > 1 or abs(fy - y) > 1:
+                self._emit(f"Target moved to ({fx}, {fy}) before the move; re-aiming.")
+                x, y = fx, fy
+                target = self._ensure_clickable_target(x, y)
 
         # Always glide: nothing here skips the movement, whatever the Smooth
         # mouse move / Relative nudge switches say. Read the current pointer
@@ -1260,6 +1778,11 @@ class PyAutoGUIClicker:
         self._verify_cursor(x, y, "the glide")
         self._emit(f"Mouse moved: cursor verified at ({x}, {y}).")
 
+        # Still visible at the freshly measured point?  If the target drifted
+        # during the glide, correct the aim; if it vanished, stop right here.
+        if locate_target is not None:
+            x, y, target = self._follow_target(locate_target, x, y, target)
+
         # 1 px hover wobble via SendInput (keeps the raw-input stream alive),
         # then the short hover wait.
         wobble_x = x - 1 if x > 0 else x + 1
@@ -1270,12 +1793,27 @@ class PyAutoGUIClicker:
         self._failsafe_check()
         self._verify_cursor(x, y, "the hover wobble")
 
+        # Final freshness gate, immediately before the button events: the
+        # movement and hover took time, so only press if a brand-new capture
+        # still shows the target at the point the pointer has reached.
+        if locate_target is not None:
+            x, y, target = self._follow_target(locate_target, x, y, target)
+            # The screenshot verification above leaves the pointer still for
+            # a moment.  Put a fresh 1 px hover move immediately before the
+            # press (no sleep) so Roblox sees the mouse arrive/hover just
+            # before DOWN, as it does for a physical click.
+            hover_x = x - 1 if x > 0 else x + 1
+            self._platform.move_absolute(hover_x, y)
+            self._platform.move_absolute(x, y)
+            self._verify_cursor(x, y, "the pre-click hover refresh")
+            self._emit(f"Click stage: hover refreshed at ({x}, {y}) immediately before button DOWN.")
+
         button = "right" if click_type == "right" else "left"
         presses = 2 if click_type == "double" else 1
         for index in range(presses):
             if index:
                 self._sleep(DOUBLE_CLICK_INTERVAL)
-            self._click_button(button)
+            self._click_button(button, x, y)
         label = "double-click" if click_type == "double" else f"{button} click"
         target_text = target.describe() if target is not None else "the desktop"
         self._emit(
@@ -1283,6 +1821,43 @@ class PyAutoGUIClicker:
             "Windows accepted the input; the target application's own handling "
             "is not verified."
         )
+        if locate_target is not None:
+            # Visual receipt check: SendInput accepting a button event does
+            # not prove the game used it.  Look at the target one more time
+            # after button-up.  This is reported honestly and never upgrades
+            # a dispatch into a claimed success.
+            try:
+                after_point = locate_target()
+            except Exception as exc:
+                self._emit(
+                    "Click execution result: could not check the target after "
+                    f"the click ({type(exc).__name__}: {exc})."
+                )
+            else:
+                if after_point is None:
+                    self._emit(
+                        "Click execution result: target is no longer visible in "
+                        "the fresh post-click capture — visual reaction observed."
+                    )
+                else:
+                    self._emit(
+                        f"Click execution result: target still visible at "
+                        f"({int(after_point[0])}, {int(after_point[1])}) in the "
+                        "fresh post-click capture — the click produced no "
+                        "visible reaction yet."
+                    )
+
+
+def _clicker_accepts_visibility_guard(clicker: Any) -> bool:
+    """True when ``clicker.click`` accepts the ``locate_target=`` keyword.
+
+    The built-in clicker does.  Simple injected clickers used by callers and
+    tests keep their historical 4-argument contract and are called unchanged.
+    """
+    try:
+        return "locate_target" in inspect.signature(clicker.click).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class AutomationEngine(threading.Thread):
@@ -1329,6 +1904,93 @@ class AutomationEngine(threading.Thread):
 
     def _log_stage(self, message: str) -> None:
         self._log("info", message)
+
+    def _make_visibility_probe(
+        self,
+        match: MatchResult,
+        templates: Sequence[LoadedTemplate],
+        scan_region: ScreenRegion,
+    ) -> Callable[[], tuple[int, int, int, int] | None]:
+        """Return a callable that re-localizes the target on a fresh capture.
+
+        The clicker calls it before moving, after the glide and immediately
+        before the button events.  Each call captures the target's small
+        verification window again, so the answer is never a cached detection.
+        The probe is a confirmation of the already detected candidate, so it
+        uses the lower hover-tolerant threshold: after the pointer arrives the
+        button may be highlighted/scaled and correlate below the strict
+        detection threshold while still being plainly visible.
+        """
+        latest: dict[str, MatchResult] = {"match": match}
+
+        def locate_target() -> tuple[int, int, int, int] | None:
+            fresh = confirm_match_visible(
+                latest["match"],
+                templates,
+                self.settings.confidence,
+                scan_region,
+                self._capture_fn,
+                should_stop=self.stop_event.is_set,
+                verification_confidence=hover_confirmation_confidence(
+                    self.settings.confidence
+                ),
+            )
+            if fresh is None:
+                return None
+            latest["match"] = fresh
+            return fresh.center_x, fresh.center_y, fresh.width, fresh.height
+
+        return locate_target
+
+    def _relocalize_visible(
+        self,
+        templates: Sequence[LoadedTemplate],
+        scan_region: ScreenRegion,
+    ) -> MatchResult | None:
+        """One immediate full-frame re-lookup after a local confirmation miss.
+
+        The target may have drifted further than the verification margin while
+        the scan was running.  In that case the old local window is empty but
+        the target is still on screen at a new place.  Take a fresh full-frame
+        capture (never the old frame), locate it again, and confirm the new
+        position with one more immediate local capture.  Returns ``None``
+        only when the fresh pixels really do not show the target.
+        """
+        try:
+            frame = self._capture_fn(scan_region)
+        except Exception as exc:
+            self._log(
+                "warn",
+                f"Could not re-locate the target after a confirmation miss: {exc}.",
+            )
+            return None
+        if (
+            not isinstance(frame, np.ndarray)
+            or frame.ndim != 3
+            or frame.shape[2] < 3
+        ):
+            return None
+        located = find_best_match(
+            frame,
+            templates,
+            self.settings.confidence,
+            scan_region,
+            should_stop=self.stop_event.is_set,
+        )
+        if located is None or self.stop_event.is_set():
+            return None
+        try:
+            return confirm_match_visible(
+                located,
+                templates,
+                self.settings.confidence,
+                scan_region,
+                self._capture_fn,
+                should_stop=self.stop_event.is_set,
+            )
+        except Exception as exc:
+            self._log("warn", f"Could not confirm the re-located target: {exc}.")
+            return None
 
     def run(self) -> None:
         reason = "stopped"
@@ -1389,11 +2051,15 @@ class AutomationEngine(threading.Thread):
                 "info",
                 "Click input: 15-step SendInput glide → cursor check → target window "
                 "foreground → SendInput button down → "
-                f"{self.settings.button_hold * 1000:.0f} ms hold → button up.",
+                f"{self.settings.button_hold * 1000:.0f} ms hold → button up. "
+                "The target is re-checked on a fresh capture before the move and "
+                "again immediately before the button; a vanished target is skipped.",
             )
 
             capture_failures = 0
             first_frame = True
+            clicker_accepts_guard = _clicker_accepts_visibility_guard(self._clicker)
+            next_click_at = 0.0
             while not self.stop_event.is_set():
                 try:
                     frame = self._capture_fn(scan_region)
@@ -1458,20 +2124,96 @@ class AutomationEngine(threading.Thread):
                     break
 
                 if match is not None:
+                    # The post-click delay is only a minimum gap between clicks:
+                    # it never pauses watching the screen.  A match seen while
+                    # still cooling down is NOT held until the cooldown ends:
+                    # that wait used to age it until its fresh re-check failed.
+                    # Skip it and keep scanning at the normal cadence; a match
+                    # found after the cooldown is confirmed straight away.
+                    now = time.monotonic()
+                    if now < next_click_at:
+                        pause = min(
+                            next_click_at - now,
+                            max(0.0, self.settings.scan_interval),
+                        )
+                        if pause > 0 and self.stop_event.wait(pause):
+                            break
+                        continue
+
+                    # The match came from the frame captured above.  Re-check
+                    # it right now with a fresh capture of the matched area
+                    # before anything moves: never steer the pointer with
+                    # stale coordinates, and never wait for the target to
+                    # disappear first.
+                    try:
+                        confirmed = confirm_match_visible(
+                            match,
+                            templates,
+                            self.settings.confidence,
+                            scan_region,
+                            self._capture_fn,
+                            should_stop=self.stop_event.is_set,
+                        )
+                    except Exception as exc:
+                        self._log(
+                            "warn",
+                            f"Could not re-check the target before moving: {exc}. "
+                            "Stale coordinates discarded; rescanning.",
+                        )
+                        continue
+                    if self.stop_event.is_set():
+                        break
+                    if confirmed is None:
+                        # It may only have moved beyond the local verification
+                        # window.  Re-look at the whole fresh screen and use
+                        # the new centre if the target is still there.
+                        relocated = self._relocalize_visible(templates, scan_region)
+                        if relocated is None:
+                            self._log(
+                                "info",
+                                f"Target at ({match.center_x}, {match.center_y}) is no "
+                                "longer visible in the fresh capture — stale coordinates "
+                                "discarded; rescanning now.",
+                            )
+                            continue
+                        if self.stop_event.is_set():
+                            break
+                        self._log(
+                            "info",
+                            f"Target moved out of its local window — "
+                            f"re-located at ({relocated.center_x}, {relocated.center_y}) "
+                            "in the fresh capture; using the latest coordinates.",
+                        )
+                        confirmed = relocated
+                    match = confirmed
                     x, y = match.center_x, match.center_y
                     self._log(
                         "found",
                         f"Target detected: {match.name} at ({x}, {y}) — "
-                        f"{match.confidence * 100:.1f}% match; sending "
-                        f"{self.settings.click_type} click.",
+                        f"{match.confidence * 100:.1f}% match; verified still visible; "
+                        f"sending {self.settings.click_type} click now.",
                     )
                     try:
-                        self._clicker.click(
-                            x,
-                            y,
-                            self.settings.click_type,
-                            self.settings.smooth_move,
-                        )
+                        if clicker_accepts_guard:
+                            self._clicker.click(
+                                x,
+                                y,
+                                self.settings.click_type,
+                                self.settings.smooth_move,
+                                locate_target=self._make_visibility_probe(
+                                    match, templates, scan_region
+                                ),
+                            )
+                        else:
+                            self._clicker.click(
+                                x,
+                                y,
+                                self.settings.click_type,
+                                self.settings.smooth_move,
+                            )
+                    except TargetVanishedError as exc:
+                        self._log("info", f"{exc} Rescanning now.")
+                        continue
                     except pyautogui.FailSafeException:
                         raise
                     except Exception as exc:
@@ -1484,10 +2226,12 @@ class AutomationEngine(threading.Thread):
                         break
 
                     self._status("Target Found — Click Sent")
-                    if self.stop_event.wait(max(0.0, self.settings.click_cooldown)):
+                    next_click_at = time.monotonic() + max(
+                        0.0, self.settings.click_cooldown
+                    )
+                    if self.stop_event.is_set():
                         break
-                    if not self.stop_event.is_set():
-                        self._status("Scanning...")
+                    self._status("Scanning...")
                 else:
                     if self.stop_event.wait(max(0.0, self.settings.scan_interval)):
                         break
@@ -3668,6 +4412,53 @@ def _run_self_test(report_path: Path) -> int:
             assert blocked_platform.moves == [], blocked_platform.moves
             assert blocked_platform.button_events == [], blocked_platform.button_events
             checks["uipi_gate"] = {"ok": True, "message": blocked_message}
+
+            # Visibility freshness: a brand-new local capture re-finds the
+            # target at its live centre; a vanished target gives None; and the
+            # clicker refuses to move or press for a target that is gone.
+            def _verify_capture(bounds: ScreenRegion) -> np.ndarray:
+                return frame[
+                    bounds.top - region.top : bounds.bottom - region.top,
+                    bounds.left - region.left : bounds.right - region.left,
+                ].copy()
+
+            rechecked = confirm_match_visible(
+                match, [template], 0.8, region, _verify_capture
+            )
+            assert rechecked is not None and (
+                rechecked.center_x, rechecked.center_y
+            ) == expected_center, rechecked
+            blank = np.full_like(frame, (40, 40, 40))
+            vanished = confirm_match_visible(
+                match,
+                [template],
+                0.8,
+                region,
+                lambda bounds: blank[
+                    bounds.top - region.top : bounds.bottom - region.top,
+                    bounds.left - region.left : bounds.right - region.left,
+                ],
+            )
+            assert vanished is None
+            vanish_platform = _SelfTestPlatform()
+            vanish_message = ""
+            try:
+                PyAutoGUIClicker(
+                    sleep_fn=lambda _seconds: None,
+                    platform=vanish_platform,
+                ).click(180, 115, "left", True, locate_target=lambda: None)
+            except TargetVanishedError as exc:
+                vanish_message = str(exc)
+            assert "stale coordinates" in vanish_message, vanish_message
+            assert vanish_platform.moves == [], vanish_platform.moves
+            assert vanish_platform.button_events == [], vanish_platform.button_events
+            checks["visibility_guard"] = {
+                "ok": True,
+                "rechecked_center": [rechecked.center_x, rechecked.center_y],
+                "vanished_is_none": vanished is None,
+                "moves_after_vanished": len(vanish_platform.moves),
+                "buttons_after_vanished": len(vanish_platform.button_events),
+            }
 
         # The snippet folder must be writable without administrator privileges.
         targets_error = ""

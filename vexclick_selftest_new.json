@@ -1,0 +1,312 @@
+{
+  "ok": true,
+  "app_name": "VexClick",
+  "app_version": "1.2.0",
+  "frozen": false,
+  "app_dir": "D:\\DSH\\VexClick",
+  "bundle_dir": "D:\\DSH\\VexClick",
+  "checks": {
+    "template_match": {
+      "ok": true,
+      "confidence": 1.0,
+      "center": [
+        180,
+        115
+      ],
+      "expected_center": [
+        180,
+        115
+      ]
+    },
+    "engine": {
+      "ok": true,
+      "click": [
+        180,
+        115,
+        "left",
+        false
+      ],
+      "statuses": [
+        "Scanning...",
+        "Target Found — Click Sent",
+        "Idle"
+      ],
+      "finished": "stopped"
+    },
+    "clicker_contract": {
+      "ok": true,
+      "moves": [
+        [
+          105,
+          101
+        ],
+        [
+          111,
+          102
+        ],
+        [
+          116,
+          103
+        ],
+        [
+          121,
+          104
+        ],
+        [
+          127,
+          105
+        ],
+        [
+          132,
+          106
+        ],
+        [
+          137,
+          107
+        ],
+        [
+          143,
+          108
+        ],
+        [
+          148,
+          109
+        ],
+        [
+          153,
+          110
+        ],
+        [
+          159,
+          111
+        ],
+        [
+          164,
+          112
+        ],
+        [
+          169,
+          113
+        ],
+        [
+          175,
+          114
+        ],
+        [
+          180,
+          115
+        ],
+        [
+          179,
+          115
+        ],
+        [
+          180,
+          115
+        ]
+      ],
+      "button_events": [
+        [
+          "down",
+          "left"
+        ],
+        [
+          "up",
+          "left"
+        ],
+        [
+          "down",
+          "left"
+        ],
+        [
+          "up",
+          "left"
+        ]
+      ],
+      "sleeps": [
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.02,
+        0.05,
+        0.1,
+        0.08,
+        0.1
+      ]
+    },
+    "repeat_click_approach": {
+      "ok": true,
+      "moves": [
+        [
+          178,
+          115
+        ],
+        [
+          177,
+          115
+        ],
+        [
+          175,
+          115
+        ],
+        [
+          174,
+          115
+        ],
+        [
+          172,
+          115
+        ],
+        [
+          173,
+          115
+        ],
+        [
+          173,
+          115
+        ],
+        [
+          174,
+          115
+        ],
+        [
+          174,
+          115
+        ],
+        [
+          175,
+          115
+        ],
+        [
+          175,
+          115
+        ],
+        [
+          176,
+          115
+        ],
+        [
+          176,
+          115
+        ],
+        [
+          177,
+          115
+        ],
+        [
+          177,
+          115
+        ],
+        [
+          178,
+          115
+        ],
+        [
+          178,
+          115
+        ],
+        [
+          179,
+          115
+        ],
+        [
+          179,
+          115
+        ],
+        [
+          180,
+          115
+        ],
+        [
+          179,
+          115
+        ],
+        [
+          180,
+          115
+        ]
+      ],
+      "button_events": [
+        [
+          "down",
+          "left"
+        ],
+        [
+          "up",
+          "left"
+        ]
+      ],
+      "sleeps": [
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.015,
+        0.02,
+        0.05,
+        0.1
+      ]
+    },
+    "uipi_gate": {
+      "ok": true,
+      "message": "Windows UIPI can block clicking 'Elevated target' [class VexClickSelfTest, pid 1, integrity Medium (0x2000)] at (180, 115): VexClick runs at Low (0x1000) integrity but the target window is at Medium (0x2000). Windows drops injected mouse buttons from a lower-integrity process; the cursor can still move, which is why the pointer can reach the target without a click. Fix: right-click VexClick.exe and choose 'Run as administrator', or give the VexClick folder a normal integrity label from an elevated Command Prompt: icacls \"D:\\DSH\\VexClick\" /setintegritylevel Medium /T"
+    },
+    "visibility_guard": {
+      "ok": true,
+      "rechecked_center": [
+        180,
+        115
+      ],
+      "vanished_is_none": true,
+      "moves_after_vanished": 0,
+      "buttons_after_vanished": 0
+    },
+    "targets_directory": {
+      "ok": true,
+      "path": "D:\\DSH\\VexClick\\targets",
+      "preferred": "D:\\DSH\\VexClick\\targets",
+      "warnings": [],
+      "error": ""
+    },
+    "icon_bundled": true,
+    "keyboard_imported": true,
+    "opencv_version": "5.1.0",
+    "pillow_version": "13.0.0",
+    "pyautogui_failsafe": true,
+    "input_backend": {
+      "kind": "Win32 SendInput (glide MOVE|ABSOLUTE + buttons)",
+      "platform": "win32",
+      "input_struct_size": 40,
+      "process_integrity": "Low (0x1000)",
+      "process_integrity_rid": 4096,
+      "uipi_risk": true
+    }
+  }
+}
